@@ -6,7 +6,7 @@ A single-file Chromium web app for low-latency Android screen streaming over USB
 
 Open **https://welcome-1-home-guys-its-great.github.io/android-usb-game-streamer/** in a current Chrome/Chromium browser on ChromeOS or desktop. The app is served over HTTPS, so you do not need to download the HTML file or run a local web server. On first connection, the app downloads and caches the official 90 KB scrcpy server binary in the browser.
 
-If the hosted URL is not available yet, wait for the **Deploy to GitHub Pages** workflow to finish. GitHub Pages must be enabled for this repository; the workflow attempts to configure it automatically.
+If the hosted URL is not available yet, enable GitHub Pages in the repository's **Settings → Pages** and choose **GitHub Actions** as the build and deployment source. Then wait for the **Deploy to GitHub Pages** workflow to finish.
 
 ## Connect your phone
 
