@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#090b10">
+  <title>USB Android Stream</title>
+  <style>
+    :root { color-scheme: dark; font: 14px/1.4 system-ui, sans-serif; background: #090b10; color: #e8edf5; }
+    * { box-sizing: border-box; }
+    body { margin: 0; width: 100vw; height: 100dvh; overflow: hidden; }
+    #stage { width: 100%; height: 100%; display: grid; place-items: center; background: #050608; }
+    #screen { display: block; width: 100%; height: 100%; object-fit: contain; outline: none; touch-action: none; }
+    #toolbar { position: fixed; z-index: 2; inset: 0 0 auto; min-height: 58px; display: flex; align-items: center; gap: 9px; padding: 9px 12px; background: #111722ed; border-bottom: 1px solid #283142; transition: opacity .18s, transform .18s; }
+    button, select { color: #e8edf5; background: #1b2533; border: 1px solid #344155; border-radius: 7px; padding: 8px 10px; font: inherit; }
+    button { cursor: pointer; white-space: nowrap; }
+    button:hover, select:hover { background: #263448; }
+    button:disabled { opacity: .55; cursor: wait; }
+    label { display: flex; align-items: center; gap: 6px; color: #aab6c8; white-space: nowrap; }
+    input[type=range] { width: 98px; accent-color: #62a6ff; }
+    #stats { margin-left: auto; color: #9fb0c7; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    #status { position: fixed; z-index: 1; left: 50%; bottom: 18px; transform: translateX(-50%); max-width: min(92vw, 680px); padding: 8px 12px; border: 1px solid #283142; border-radius: 8px; background: #111722e8; color: #c7d2e2; text-align: center; }
+    #server-file { display: none; }
+    :fullscreen #toolbar { opacity: 0; transform: translateY(-100%); pointer-events: none; }
+    :fullscreen #toolbar:hover { opacity: 1; transform: none; pointer-events: auto; }
+    @media (max-width: 760px) { #toolbar { flex-wrap: wrap; gap: 6px; } label { font-size: 12px; } input[type=range] { width: 72px; } #stats { margin-left: 0; } }
+  </style>
+</head>
+<body>
+  <main id="stage"><canvas id="screen" tabindex="0" aria-label="Android screen"></canvas></main>
+  <header id="toolbar">
+    <button id="connect">Connect</button>
+    <button id="server-picker" title="Choose a local scrcpy-server-v3.3.4 file">Server file</button>
+    <input id="server-file" type="file" aria-label="Choose scrcpy server binary">
+    <label>Size <select id="resolution"><option>540</option><option selected>720</option><option>960</option></select></label>
+    <label>Bitrate <input id="bitrate" type="range" min="1" max="6" step="0.5" value="2"><span id="bitrate-value">2 Mbps</span></label>
+    <button id="screen-power" disabled>Screen off</button>
+    <button id="fullscreen">Fullscreen</button>
+    <output id="stats">0 FPS · — ms decode</output>
+  </header>
+  <output id="status" role="status">Connect an Android phone with USB debugging enabled.</output>
+
+  <script type="module">
+    import { Adb, adbDaemonAuthenticate } from "https://esm.sh/@yume-chan/adb@3.0.0-beta.5?bundle";
+    import { AdbWebCryptoCredentialManager, TangoIndexedDbStorage } from "https://esm.sh/@yume-chan/adb-credential-web@3.0.0-beta.5?bundle";
+    import { AdbDaemonWebUsbDeviceManager } from "https://esm.sh/@yume-chan/adb-daemon-webusb@3.0.0-beta.5?bundle";
+    import { AdbScrcpyClient, AdbScrcpyOptions3_3_4 } from "https://esm.sh/@yume-chan/adb-scrcpy@3.0.0-beta.5?bundle";
+    import { AndroidKeyCode, AndroidKeyEventAction, AndroidKeyEventMeta, AndroidMotionEventAction, DefaultServerPath, ScrcpyVideoCodecId } from "https://esm.sh/@yume-chan/scrcpy@3.0.0-beta.5?bundle";
+    import { AutoCanvasRenderer, WebCodecsVideoDecoder } from "https://esm.sh/@yume-chan/scrcpy-decoder-webcodecs@3.0.0-beta.5?bundle";
+
+    const SERVER_VERSION = "3.3.4";
+    const SERVER_URL = `https://github.com/Genymobile/scrcpy/releases/download/v${SERVER_VERSION}/scrcpy-server-v${SERVER_VERSION}`;
+    const CACHE_NAME = `scrcpy-server-${SERVER_VERSION}`;
+    const $ = (id) => document.getElementById(id);
+    const canvas = $("screen");
+    let adb, device, client, decoder, renderer, pendingDevice, uploadedServer;
+    let screenIsOff = false;
+    let lastDisplayed = 0;
+    let pressedKeys = new Set();
+    let pointer = { x: 0.5, y: 0.5 };
+    const setStatus = (text) => { $("status").textContent = text; };
+    const reportError = (error) => setStatus(error instanceof Error ? error.message : String(error));
+    const send = (promise) => { promise?.catch(reportError); };
+
+    async function serverBytes() {
+      if (uploadedServer) return uploadedServer;
+      if ("caches" in window) {
+        const cache = await caches.open(CACHE_NAME);
+        const saved = await cache.match(SERVER_URL);
+        if (saved) return new Uint8Array(await saved.arrayBuffer());
+      }
+      const response = await fetch(SERVER_URL, { cache: "force-cache" });
+      if (!response.ok) throw new Error(`Server download failed (${response.status}); use Server file to select the matching binary.`);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (!bytes.length) throw new Error("The downloaded scrcpy server file is empty.");
+      if ("caches" in window) {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(SERVER_URL, new Response(bytes.slice(), { headers: { "content-type": "application/octet-stream" } }));
+      }
+      return bytes;
+    }
+
+    $("server-picker").addEventListener("click", () => $("server-file").click());
+    $("server-file").addEventListener("change", async (event) => {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      uploadedServer = new Uint8Array(await file.arrayBuffer());
+      if (!uploadedServer.length) { uploadedServer = undefined; setStatus("That server file is empty."); return; }
+      try {
+        if ("caches" in window) {
+          const cache = await caches.open(CACHE_NAME);
+          await cache.put(SERVER_URL, new Response(uploadedServer.slice(), { headers: { "content-type": "application/octet-stream" } }));
+        }
+        setStatus(`Loaded ${file.name}. Press Connect to start.`);
+      } catch (error) { reportError(error); }
+    });
+
+    $("bitrate").addEventListener("input", (event) => { $("bitrate-value").textContent = `${event.target.value} Mbps`; });
+
+    async function connect() {
+      if (client) { await disconnect(); return; }
+      if (!window.isSecureContext || !navigator.usb || !AdbDaemonWebUsbDeviceManager.BROWSER) {
+        throw new Error("WebUSB requires Chrome/Chromium on https:// or http://localhost.");
+      }
+      const manager = AdbDaemonWebUsbDeviceManager.BROWSER;
+      // Open the chooser synchronously within the click gesture; do not await network first.
+      const deviceRequest = pendingDevice ? Promise.resolve(pendingDevice) : manager.requestDevice();
+      $("connect").disabled = true;
+      setStatus("Choose the phone in the USB picker; preparing the scrcpy server…");
+      try {
+        const [chosenDevice, server] = await Promise.all([deviceRequest, serverBytes()]);
+        if (!chosenDevice) throw new Error("No USB device was selected.");
+        device = chosenDevice;
+        pendingDevice = undefined;
+        const transport = await adbDaemonAuthenticate({
+          serial: device.serial,
+          connection: await device.connect(),
+          credentialManager: new AdbWebCryptoCredentialManager(new TangoIndexedDbStorage(), "android-usb-game-streamer"),
+          onPublicKeyAuthentication: () => setStatus("Unlock the phone and approve the USB debugging key prompt."),
+        });
+        adb = new Adb(transport);
+        await AdbScrcpyClient.pushServer(adb, new ReadableStream({
+          start(controller) { controller.enqueue(server); controller.close(); },
+        }), DefaultServerPath);
+        renderer = new AutoCanvasRenderer({ createCanvas: () => canvas });
+        decoder = new WebCodecsVideoDecoder({
+          codec: ScrcpyVideoCodecId.H264,
+          renderer,
+          hardwareAcceleration: "prefer-hardware",
+          optimizeForLatency: true,
+        });
+        if (!WebCodecsVideoDecoder.isSupported) throw new Error("This browser does not support WebCodecs VideoDecoder; software decoding is intentionally disabled.");
+        const options = new AdbScrcpyOptions3_3_4({
+          maxSize: Number($("resolution").value),
+          videoBitRate: Number($("bitrate").value) * 1_000_000,
+          maxFps: 60,
+          videoCodec: "h264",
+          audio: false,
+          control: true,
+          powerOffOnClose: false,
+          sendDummyByte: false,
+        });
+        client = await AdbScrcpyClient.start(adb, DefaultServerPath, options);
+        if (!client.videoStream) throw new Error("The scrcpy server did not provide a video stream.");
+        const video = await client.videoStream;
+        video.stream.pipeTo(decoder.writable).catch((error) => { if (client) reportError(error); });
+        client.exited.then(() => { if (client) void disconnect(); }).catch(() => {});
+        $("connect").textContent = "Disconnect";
+        $("screen-power").disabled = false;
+        canvas.focus();
+        lastDisplayed = decoder.framesDisplayed;
+        setStatus("Connected. Click the screen for pointer lock; Esc releases the mouse.");
+        window.__fpsTimer ??= setInterval(() => {
+          if (!decoder) return;
+          const displayed = decoder.framesDisplayed;
+          const fps = displayed - lastDisplayed;
+          lastDisplayed = displayed;
+          const decodeMs = decoder.framesDecoded ? decoder.totalDecodeTime / decoder.framesDecoded : 0;
+          $("stats").textContent = `${fps} FPS · ${decodeMs.toFixed(1)} ms decode`;
+        }, 1000);
+      } catch (error) {
+        if (pendingDevice === undefined && deviceRequest) {
+          try { pendingDevice = await deviceRequest; } catch { /* The chooser may have been cancelled. */ }
+        }
+        await disconnect(false);
+        const message = error instanceof Error ? error.message : String(error);
+        setStatus(`${message} If the download is unavailable, use Server file with scrcpy-server-v3.3.4.`);
+        throw error;
+      } finally { $("connect").disabled = false; }
+    }
+
+    async function disconnect(updateStatus = true) {
+      const oldClient = client;
+      client = undefined;
+      $("connect").textContent = "Connect";
+      $("screen-power").disabled = true;
+      screenIsOff = false;
+      $("screen-power").textContent = "Screen off";
+      releaseKeys();
+      if (oldClient) { try { await oldClient.close(); } catch (error) { reportError(error); } }
+      decoder?.dispose(); decoder = undefined; renderer = undefined;
+      if (adb) { try { await adb.close(); } catch (error) { reportError(error); } }
+      adb = undefined; device = undefined;
+      if (updateStatus) setStatus("Disconnected.");
+    }
+
+    $("connect").addEventListener("click", () => { connect().catch(reportError); });
+    $("screen-power").addEventListener("click", async () => {
+      if (!client?.controller) return;
+      screenIsOff = !screenIsOff;
+      try {
+        await client.controller.setDisplayPower(!screenIsOff);
+        $("screen-power").textContent = screenIsOff ? "Screen on" : "Screen off";
+      } catch (error) { screenIsOff = !screenIsOff; reportError(error); }
+    });
+    $("fullscreen").addEventListener("click", async () => {
+      try { if (!document.fullscreenElement) await document.documentElement.requestFullscreen(); else await document.exitFullscreen(); }
+      catch (error) { reportError(error); }
+    });
+
+    function dimensions() {
+      const width = decoder?.width || canvas.width || 1;
+      const height = decoder?.height || canvas.height || 1;
+      const rect = canvas.getBoundingClientRect();
+      const scale = Math.min(rect.width / width, rect.height / height);
+      const drawWidth = width * scale, drawHeight = height * scale;
+      return { width, height, rect, drawWidth, drawHeight, left: rect.left + (rect.width - drawWidth) / 2, top: rect.top + (rect.height - drawHeight) / 2 };
+    }
+    function position(event) {
+      const d = dimensions();
+      if (document.pointerLockElement === canvas) {
+        pointer.x = Math.max(0, Math.min(1, pointer.x + event.movementX / d.drawWidth));
+        pointer.y = Math.max(0, Math.min(1, pointer.y + event.movementY / d.drawHeight));
+      } else {
+        pointer.x = Math.max(0, Math.min(1, (event.clientX - d.left) / d.drawWidth));
+        pointer.y = Math.max(0, Math.min(1, (event.clientY - d.top) / d.drawHeight));
+      }
+      return { x: Math.round(pointer.x * d.width), y: Math.round(pointer.y * d.height), width: d.width, height: d.height };
+    }
+    function injectPointer(action, event) {
+      if (!client?.controller || !decoder) return;
+      const p = position(event);
+      send(client.controller.injectTouch({ action, pointerId: BigInt(-1), screenWidth: p.width, screenHeight: p.height, pointerX: p.x, pointerY: p.y, pressure: event.buttons ? 1 : 0, buttons: event.buttons }));
+    }
+    canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+    canvas.addEventListener("pointerdown", (event) => {
+      if (!client) return;
+      event.preventDefault(); canvas.focus(); canvas.setPointerCapture(event.pointerId);
+      injectPointer(AndroidMotionEventAction.Down, event);
+      if (event.button === 0 && document.pointerLockElement !== canvas) canvas.requestPointerLock?.();
+    });
+    canvas.addEventListener("pointermove", (event) => injectPointer(event.buttons ? AndroidMotionEventAction.Move : AndroidMotionEventAction.HoverMove, event));
+    canvas.addEventListener("pointerup", (event) => injectPointer(AndroidMotionEventAction.Up, event));
+    canvas.addEventListener("wheel", (event) => {
+      if (!client?.controller) return;
+      event.preventDefault();
+      const p = position(event);
+      send(client.controller.injectScroll({ screenWidth: p.width, screenHeight: p.height, pointerX: p.x, pointerY: p.y, scrollX: Math.max(-1, Math.min(1, -event.deltaX / 100)), scrollY: Math.max(-1, Math.min(1, -event.deltaY / 100)), buttons: 0 }));
+    }, { passive: false });
+
+    const keyMap = {
+      KeyW: "KeyW", KeyA: "KeyA", KeyS: "KeyS", KeyD: "KeyD", KeyQ: "KeyQ", KeyE: "KeyE",
+      KeyR: "KeyR", KeyF: "KeyF", KeyZ: "KeyZ", KeyX: "KeyX", KeyC: "KeyC", KeyV: "KeyV",
+      Digit0: "Digit0", Digit1: "Digit1", Digit2: "Digit2", Digit3: "Digit3", Digit4: "Digit4", Digit5: "Digit5", Digit6: "Digit6", Digit7: "Digit7", Digit8: "Digit8", Digit9: "Digit9",
+      ShiftLeft: "ShiftLeft", ShiftRight: "ShiftRight", ControlLeft: "ControlLeft", ControlRight: "ControlRight", AltLeft: "AltLeft", AltRight: "AltRight", MetaLeft: "MetaLeft", MetaRight: "MetaRight",
+      Space: "Space", Enter: "Enter", Escape: "Escape", Tab: "Tab", Backspace: "Backspace", ArrowUp: "ArrowUp", ArrowDown: "ArrowDown", ArrowLeft: "ArrowLeft", ArrowRight: "ArrowRight",
+      F1: "F1", F2: "F2", F3: "F3", F4: "F4", F5: "F5", F6: "F6", F7: "F7", F8: "F8", F9: "F9", F10: "F10", F11: "F11", F12: "F12",
+    };
+    function metaState() {
+      let meta = 0;
+      if ([...pressedKeys].some((code) => code.startsWith("Shift"))) meta |= AndroidKeyEventMeta.Shift;
+      if ([...pressedKeys].some((code) => code.startsWith("Control"))) meta |= AndroidKeyEventMeta.Ctrl;
+      if ([...pressedKeys].some((code) => code.startsWith("Alt"))) meta |= AndroidKeyEventMeta.Alt;
+      if ([...pressedKeys].some((code) => code.startsWith("Meta"))) meta |= AndroidKeyEventMeta.Meta;
+      return meta;
+    }
+    function keyEvent(event, action) {
+      if (!client?.controller || event.repeat) return;
+      const name = keyMap[event.code];
+      const keyCode = name ? AndroidKeyCode[name] : undefined;
+      if (keyCode === undefined) return;
+      event.preventDefault();
+      if (action === AndroidKeyEventAction.Down) pressedKeys.add(event.code); else pressedKeys.delete(event.code);
+      send(client.controller.injectKeyCode({ action, keyCode, repeat: 0, metaState: metaState() }));
+    }
+    canvas.addEventListener("keydown", (event) => keyEvent(event, AndroidKeyEventAction.Down));
+    window.addEventListener("keyup", (event) => keyEvent(event, AndroidKeyEventAction.Up));
+    function releaseKeys() {
+      if (client?.controller) for (const code of [...pressedKeys]) {
+        const name = keyMap[code], keyCode = name ? AndroidKeyCode[name] : undefined;
+        if (keyCode !== undefined) send(client.controller.injectKeyCode({ action: AndroidKeyEventAction.Up, keyCode, repeat: 0, metaState: 0 }));
+      }
+      pressedKeys.clear();
+    }
+    window.addEventListener("blur", releaseKeys);
+    document.addEventListener("pointerlockchange", () => { if (!document.pointerLockElement) releaseKeys(); });
+
+    if (!WebCodecsVideoDecoder.isSupported) setStatus("WebCodecs unavailable: use a current Chromium browser with hardware video decode support.");
+  </script>
+</body>
+</html>
