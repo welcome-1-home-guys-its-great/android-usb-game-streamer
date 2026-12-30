@@ -102,16 +102,18 @@
       if (!window.isSecureContext || !navigator.usb || !AdbDaemonWebUsbDeviceManager.BROWSER) {
         throw new Error("WebUSB requires Chrome/Chromium on https:// or http://localhost.");
       }
+      if (!WebCodecsVideoDecoder.isSupported) throw new Error("This browser does not support WebCodecs VideoDecoder; software decoding is intentionally disabled.");
       const manager = AdbDaemonWebUsbDeviceManager.BROWSER;
       // Open the chooser synchronously within the click gesture; do not await network first.
       const deviceRequest = pendingDevice ? Promise.resolve(pendingDevice) : manager.requestDevice();
       $("connect").disabled = true;
       setStatus("Choose the phone in the USB picker; preparing the scrcpy server…");
       try {
-        const [chosenDevice, server] = await Promise.all([deviceRequest, serverBytes()]);
+        const chosenDevice = await deviceRequest;
         if (!chosenDevice) throw new Error("No USB device was selected.");
         device = chosenDevice;
-        pendingDevice = undefined;
+        pendingDevice = chosenDevice;
+        const server = await serverBytes();
         const transport = await adbDaemonAuthenticate({
           serial: device.serial,
           connection: await device.connect(),
@@ -129,7 +131,6 @@
           hardwareAcceleration: "prefer-hardware",
           optimizeForLatency: true,
         });
-        if (!WebCodecsVideoDecoder.isSupported) throw new Error("This browser does not support WebCodecs VideoDecoder; software decoding is intentionally disabled.");
         const options = new AdbScrcpyOptions3_3_4({
           maxSize: Number($("resolution").value),
           videoBitRate: Number($("bitrate").value) * 1_000_000,
@@ -141,6 +142,7 @@
           sendDummyByte: false,
         });
         client = await AdbScrcpyClient.start(adb, DefaultServerPath, options);
+        pendingDevice = undefined;
         if (!client.videoStream) throw new Error("The scrcpy server did not provide a video stream.");
         const video = await client.videoStream;
         video.stream.pipeTo(decoder.writable).catch((error) => { if (client) reportError(error); });
@@ -159,13 +161,9 @@
           $("stats").textContent = `${fps} FPS · ${decodeMs.toFixed(1)} ms decode`;
         }, 1000);
       } catch (error) {
-        if (pendingDevice === undefined && deviceRequest) {
-          try { pendingDevice = await deviceRequest; } catch { /* The chooser may have been cancelled. */ }
-        }
         await disconnect(false);
         const message = error instanceof Error ? error.message : String(error);
         setStatus(`${message} If the download is unavailable, use Server file with scrcpy-server-v3.3.4.`);
-        throw error;
       } finally { $("connect").disabled = false; }
     }
 
